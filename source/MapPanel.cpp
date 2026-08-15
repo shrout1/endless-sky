@@ -1086,6 +1086,9 @@ void MapPanel::DrawTravelPlan()
 	bool stranded = false;
 	bool hasEscort = false;
 	map<const Ship *, double> fuel;
+	// For a ship with a multi-jump drive, how many of the hops coming up are already
+	// paid for as part of a stretch charged for back when it was first entered.
+	map<const Ship *, int> stretchHopsLeft;
 	for(const shared_ptr<Ship> &it : player.Ships())
 		if(!it->IsParked() && (!it->CanBeCarried() || it.get() == flagship) && it->GetSystem() == flagship->GetSystem())
 		{
@@ -1096,16 +1099,18 @@ void MapPanel::DrawTravelPlan()
 			}
 
 			fuel[it.get()] = it->Fuel() * it->Attributes().Get("fuel capacity");
+			stretchHopsLeft[it.get()] = 0;
 			hasEscort |= (it.get() != flagship);
 		}
 	stranded |= !hasEscort;
 
 	const double jumpRange = flagship->JumpNavigation().JumpRange();
+	const vector<const System *> &travelPlan = player.TravelPlan();
 	const System *previous = &playerSystem;
 	const System *next = nullptr;
-	for(int i = player.TravelPlan().size() - 1; i >= 0; --i, previous = next)
+	for(int i = travelPlan.size() - 1; i >= 0; --i, previous = next)
 	{
-		next = player.TravelPlan()[i];
+		next = travelPlan[i];
 
 		bool isJump, isWormhole, isMappable;
 		Color wormholeColor;
@@ -1120,7 +1125,61 @@ void MapPanel::DrawTravelPlan()
 			for(auto &it : fuel)
 				if(it.second >= 0.)
 				{
-					double cost = it.first->JumpNavigation().GetCheapestJumpType(previous, next).second;
+					const Ship &ship = *it.first;
+					int &hopsLeft = stretchHopsLeft[it.first];
+
+					// Already paid for as part of a multi-jump stretch entered earlier;
+					// nothing more to check or deduct for this hop.
+					if(hopsLeft > 0)
+					{
+						--hopsLeft;
+						continue;
+					}
+
+					double cost;
+					if(!ship.HasMultiJumpDrive())
+						cost = ship.JumpNavigation().GetCheapestJumpType(previous, next).second;
+					else
+					{
+						// This ship could engage its multi-jump drive here. Look ahead to see
+						// how far it would actually carry it (a "multi jump max jumps" cap, or
+						// a leg further along that turns out not to be jumpable at all, can cut
+						// the stretch short), and what that stretch would cost in total.
+						double maxJumps = ship.Attributes().Get("multi jump max jumps");
+						bool flatFuel = ship.Attributes().Get("multi jump flat fuel");
+						int cap = (maxJumps > 0.) ? max(1, static_cast<int>(maxJumps)) : i + 1;
+
+						double stretchCost = 0.;
+						double firstLegCost = 0.;
+						int hopsInStretch = 0;
+						const System *from = previous;
+						for(int j = i; j >= 0 && hopsInStretch < cap; --j)
+						{
+							const System *to = travelPlan[j];
+							pair<JumpType, double> jumpUsed = ship.JumpNavigation().GetCheapestJumpType(from, to);
+							if(jumpUsed.first == JumpType::NONE)
+								break;
+							stretchCost += jumpUsed.second;
+							if(!hopsInStretch)
+								firstLegCost = jumpUsed.second;
+							++hopsInStretch;
+							from = to;
+						}
+						double stretchTotal = flatFuel ? firstLegCost : stretchCost;
+
+						// Only worth engaging the drive if it actually reaches past this hop
+						// and the whole stretch is affordable right now; otherwise this ship
+						// would just take an ordinary jump instead, same as one without the
+						// drive at all.
+						if(hopsInStretch > 1 && stretchTotal <= it.second)
+						{
+							cost = stretchTotal;
+							hopsLeft = hopsInStretch - 1;
+						}
+						else
+							cost = ship.JumpNavigation().GetCheapestJumpType(previous, next).second;
+					}
+
 					if(!cost || cost > it.second)
 					{
 						it.second = -1.;

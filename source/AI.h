@@ -151,6 +151,10 @@ private:
 	// next desired system. Will target a landable planet to refuel.
 	// If the ship is an escort it will only use routes known to the player.
 	void SelectRoute(Ship &ship, const System *targetSystem);
+	// Chart a direct route for a multi-jump-capable ship to the given destination,
+	// setting both its jump path and its target system (the route's first hop) to
+	// match. Returns whether a route was actually found.
+	bool ChartMultiJumpRoute(Ship &ship, const System *destination);
 	bool ShouldDock(const Ship &ship, const Ship &parent, const System *playerSystem) const;
 
 	// Methods of moving from the current position to a desired position / orientation.

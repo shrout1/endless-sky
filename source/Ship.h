@@ -39,6 +39,7 @@ this program. If not, see <https://www.gnu.org/licenses/>.
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 class ConditionsStore;
@@ -313,6 +314,26 @@ public:
 	bool IsUsingJumpDrive() const;
 	// Check if this ship is currently able to enter hyperspace to it target.
 	bool IsReadyToJump(bool waitingIsReady = false) const;
+	// Check if this ship has a multi-jump drive installed, allowing it to jump directly
+	// to the far end of a queued multi-system jump path in a single hyperspace jump.
+	// This is a generic capability: any outfit may grant it via the "multi jump drive"
+	// attribute, so mods can add their own items that take advantage of it.
+	bool HasMultiJumpDrive() const;
+	// Get the jump path this ship's multi-jump drive is queued to follow, in travel
+	// order (the next system to visit first, the final destination last).
+	const std::vector<const System *> &GetJumpPath() const;
+	// Set the jump path this ship's multi-jump drive should follow, in travel order.
+	void SetJumpPath(std::vector<const System *> path);
+	// Get the system this ship's multi-jump would actually land in right now. This is
+	// the far end of the jump path, unless a "multi jump max jumps" cap cuts it short.
+	const System *MultiJumpDestination() const;
+	// Get the total fuel needed to travel this ship's queued jump path in a single
+	// multi-jump, and whether the final leg taken uses a jump drive. The fuel cost is
+	// 0 if the path is empty or can't be jumped in full.
+	std::pair<double, bool> JumpPathFuel() const;
+	// Get how many ordinary jumps the hyperspace transit currently in progress counts
+	// as, for the purpose of advancing the calendar once it completes. Normally 1.
+	int HyperspaceLegs() const;
 	// Check if this ship is allowed to land on this planet, accounting for its personality.
 	bool IsRestrictedFrom(const Planet &planet) const;
 	// Check if this ship is allowed to enter this system, accounting for its personality.
@@ -511,6 +532,11 @@ public:
 	const StellarObject *GetTargetStellar() const;
 	// Get ship's target system (it should always be one jump / wormhole pass away).
 	const System *GetTargetSystem() const;
+	// Get the system this ship is actually entering hyperspace towards. This is the
+	// same as GetTargetSystem() for a normal jump, but for a multi-jump it is the far
+	// end of the queued jump path rather than just the next system along the way.
+	// Only meaningful while IsEnteringHyperspace() is true.
+	const System *GetHyperspaceSystem() const;
 	// Mining target.
 	std::shared_ptr<Minable> GetTargetAsteroid() const;
 	std::shared_ptr<Flotsam> GetTargetFlotsam() const;
@@ -745,6 +771,10 @@ private:
 	bool isUsingJumpDrive = false;
 	double hyperspaceFuelCost = 0.;
 	Point hyperspaceOffset;
+	// How many ordinary jumps this hyperspace transit counts as for the purpose of
+	// advancing the calendar. Normally 1, but a multi-jump drive with a "multi jump
+	// cumulative time" attribute sets this to however many legs it's actually taking.
+	int hyperspaceLegs = 1;
 
 	// The hull may spring a "leak" (venting atmosphere, flames, blood, etc.)
 	// when the ship is dying.
@@ -774,6 +804,9 @@ private:
 	const StellarObject *targetPlanet = nullptr;
 	const System *targetSystem = nullptr;
 	std::weak_ptr<Minable> targetAsteroid;
+	// The system path a multi-jump drive is queued to jump this ship through, in
+	// travel order (next system first, final destination last).
+	std::vector<const System *> jumpPath;
 	std::weak_ptr<Flotsam> targetFlotsam;
 	std::set<const Flotsam *> tractorFlotsam;
 	const FormationPattern *formationPattern = nullptr;

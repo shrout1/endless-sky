@@ -2250,6 +2250,13 @@ void AI::MoveEscort(Ship &ship, Command &command)
 				ship.SetTargetStellar(nullptr);
 		}
 
+		// If this escort has its own multi-jump drive, chart a direct route to wherever
+		// the parent currently is, so a ship that fell behind can close the gap in one
+		// go instead of being stuck taking the whole distance one hop at a time.
+		if(!ship.GetTargetStellar() && ship.HasMultiJumpDrive()
+				&& (ship.GetJumpPath().empty() || ship.GetJumpPath().back() != parent.GetSystem()))
+			ChartMultiJumpRoute(ship, parent.GetSystem());
+
 		// If the ship has no destination or the destination is unreachable, route to the parent's system.
 		if(!ship.GetTargetStellar() && (!ship.GetTargetSystem() || !ship.JumpNavigation().JumpFuel(ship.GetTargetSystem())))
 		{
@@ -2281,16 +2288,68 @@ void AI::MoveEscort(Ship &ship, Command &command)
 			MoveTo(ship, command, Point(), Point(), 40., 0.1);
 	}
 	// If the parent is in-system and planning to jump, non-staying escorts should follow suit.
-	else if(parent.Commands().Has(Command::JUMP) && parent.GetTargetSystem() && !isStaying)
+	// This also has to cover a parent that's already mid-transit: once a ship actually starts
+	// hyperspacing, its autopilot stops reissuing JUMP every frame (there's nothing left to
+	// decide), so Commands() alone would drop the follow signal right when escorts need it most.
+	else if((parent.Commands().Has(Command::JUMP) || parent.IsEnteringHyperspace())
+			&& parent.GetTargetSystem() && !isStaying)
 	{
-		if(parent.GetTargetSystem() != ship.GetTargetSystem())
-			SelectRoute(ship, parent.GetTargetSystem());
+		// If this escort has its own multi-jump drive and the parent is actually about
+		// to engage its own multi-jump drive this time (not just falling back to an
+		// ordinary jump because it can't afford the full stretch right now), chart a
+		// direct route to wherever the parent is actually jumping to, which may be
+		// short of its final destination if the parent's drive has a "multi jump max
+		// jumps" cap. A multi-hop travel plan alone isn't enough to tell; the parent
+		// might still end up taking an ordinary single hop this time, so this checks
+		// the same affordability the parent itself checks before committing.
+		const System *destination = parent.GetTargetSystem();
+		pair<double, bool> parentPathJump = parent.HasMultiJumpDrive()
+			? parent.JumpPathFuel() : make_pair(0., false);
+		bool viaMultiJump = ship.HasMultiJumpDrive() && parentPathJump.first
+			&& parent.FuelLevel() >= parentPathJump.first;
+		if(viaMultiJump)
+			destination = parent.MultiJumpDestination();
+
+		if(viaMultiJump)
+		{
+			if(ship.GetJumpPath().empty() || ship.GetJumpPath().back() != destination)
+			{
+				// Follow the exact same route the parent itself plotted, hop for hop,
+				// instead of independently recomputing a shortest path; two ships
+				// can have equally short but different routes to the same far-off
+				// destination, which would otherwise send the fleet scattering off
+				// in different directions instead of jumping together.
+				vector<const System *> path;
+				for(const System *system : parent.GetJumpPath())
+				{
+					path.push_back(system);
+					if(system == destination)
+						break;
+				}
+
+				if(!path.empty() && ship.JumpNavigation().JumpFuel(path.front()))
+				{
+					ship.SetTargetSystem(path.front());
+					ship.SetJumpPath(std::move(path));
+				}
+				// If this escort can't actually take the parent's first hop (say it
+				// lacks a jump drive the parent has), fall back to charting its own
+				// route instead. It may go a different way, but it still gets there.
+				else if(!ChartMultiJumpRoute(ship, destination))
+					SelectRoute(ship, parent.GetTargetSystem());
+			}
+		}
+		else if(destination != ship.GetTargetSystem())
+			SelectRoute(ship, destination);
 
 		if(ship.GetTargetSystem())
 		{
 			PrepareForHyperspace(ship, command);
 			command |= Command::JUMP;
-			if(!(parent.IsEnteringHyperspace() || parent.IsReadyToJump()) || !EscortsReadyToJump(ship))
+			// Use waitingIsReady here: the parent may itself have WAIT set right now
+			// precisely because it's waiting on this escort, and reading that as "the
+			// parent isn't ready" would make both sides wait on each other forever.
+			if(!(parent.IsEnteringHyperspace() || parent.IsReadyToJump(true)) || !EscortsReadyToJump(ship))
 				command |= Command::WAIT;
 		}
 		else if(needsFuel && systemHasFuel)
@@ -4372,12 +4431,21 @@ void AI::MovePlayer(Ship &ship, Command &activeCommands)
 			}
 		if(!isWormhole)
 			ship.SetTargetSystem(system);
+
+		// Keep this ship's multi-jump drive path up to date with the remaining travel
+		// plan, in travel order (next system first, final destination last).
+		vector<const System *> path(player.TravelPlan().rbegin(), player.TravelPlan().rend());
+		ship.SetJumpPath(std::move(path));
 	}
+	else
+		ship.SetJumpPath({});
 
 	if(ship.IsEnteringHyperspace() && !ship.IsHyperspacing())
 	{
-		// Check if there's a particular planet there we want to visit.
-		const System *system = ship.GetTargetSystem();
+		// Check if there's a particular planet there we want to visit. Use the actual
+		// hyperspace destination rather than GetTargetSystem(), since a multi-jump
+		// drive may be skipping straight past several systems in between.
+		const System *system = ship.GetHyperspaceSystem();
 		set<const Planet *> destinations;
 		Date deadline;
 		const Planet *bestDestination = nullptr;
@@ -4784,11 +4852,25 @@ void AI::MovePlayer(Ship &ship, Command &activeCommands)
 		}
 		if(ship.GetTargetSystem() && !isWormhole)
 		{
-			string name = "selected star";
-			if(player.KnowsName(*ship.GetTargetSystem()))
-				name = ship.GetTargetSystem()->DisplayName();
+			// A ship with a multi-jump drive automatically jumps straight to the far end
+			// of a multi-system travel plan, or as far as a "multi jump max jumps" cap
+			// allows, exactly like a normal jump but further and pricier, whenever it
+			// can afford that stretch in one go. If it can't (e.g. a wormhole leg or
+			// insufficient fuel), it silently falls back to a normal jump to the next
+			// system instead of refusing outright.
+			pair<double, bool> pathJump = ship.HasMultiJumpDrive() ? ship.JumpPathFuel() : make_pair(0., false);
+			bool viaMultiJump = pathJump.first && ship.FuelLevel() >= pathJump.first;
+			const System *destination = viaMultiJump ? ship.MultiJumpDestination() : ship.GetTargetSystem();
 
-			if(activeCommands.Has(Command::FLEET_JUMP))
+			string name = "selected star";
+			if(player.KnowsName(*destination))
+				name = destination->DisplayName();
+
+			if(viaMultiJump)
+				Messages::Add({"Engaging multi-jump drive: jumping directly to the " + name
+						+ " system, using " + Format::Number(pathJump.first) + " fuel.",
+						GameData::MessageCategories().Get("normal")});
+			else if(activeCommands.Has(Command::FLEET_JUMP))
 			{
 				// Note: also has command JUMP on only the first call.
 				if(activeCommands.Has(Command::JUMP))
@@ -4900,7 +4982,8 @@ void AI::MovePlayer(Ship &ship, Command &activeCommands)
 			command.SetTurn(TurnToward(ship, TargetAim(ship)));
 	}
 
-	if(autoPilot.Has(Command::JUMP | Command::FLEET_JUMP) && !(player.HasTravelPlan() || ship.GetTargetSystem()))
+	if(autoPilot.Has(Command::JUMP | Command::FLEET_JUMP)
+			&& !(player.HasTravelPlan() || ship.GetTargetSystem()))
 	{
 		// The player completed their travel plan, which may have indicated a destination within the final system.
 		autoPilot.Clear(Command::JUMP | Command::FLEET_JUMP);
@@ -5356,4 +5439,26 @@ RoutePlan AI::GetRoutePlan(const Ship &ship, const System *targetSystem)
 		route = RoutePlan(it->second);
 
 	return route;
+}
+
+
+
+// Chart a direct route for a multi-jump-capable ship to the given destination,
+// setting both its jump path and its target system (the route's first hop) to
+// match. Returns whether a route was actually found.
+bool AI::ChartMultiJumpRoute(Ship &ship, const System *destination)
+{
+	RoutePlan route = GetRoutePlan(ship, destination);
+	if(!route.HasRoute())
+		return false;
+
+	// RoutePlan::Plan() returns a new vector by value on each call, so it must be
+	// captured once here rather than calling it twice for rbegin()/rend().
+	vector<const System *> steps = route.Plan();
+	vector<const System *> path(steps.rbegin(), steps.rend());
+	// Keep the target system on the next hop, the same as an ordinary jump would,
+	// and let the jump path carry the rest of the route.
+	ship.SetTargetSystem(path.front());
+	ship.SetJumpPath(std::move(path));
+	return true;
 }

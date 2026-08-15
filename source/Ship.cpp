@@ -96,6 +96,16 @@ namespace {
 
 	constexpr uint8_t MAX_THRUST_HELD_FRAMES = 12;
 
+	// Work out how many legs of a queued jump path a multi-jump drive can actually
+	// take in one go, given an optional "multi jump max jumps" cap. A cap of 0 (or
+	// no cap set at all) means the whole path can be taken at once.
+	size_t MultiJumpLegCap(size_t pathSize, double maxJumps)
+	{
+		if(maxJumps > 0. && maxJumps < pathSize)
+			return max<size_t>(1, static_cast<size_t>(maxJumps));
+		return pathSize;
+	}
+
 	// Helper function to transfer energy to a given stat if it is less than the
 	// given maximum value.
 	void DoRepair(double &stat, double &available, double maximum)
@@ -2560,6 +2570,88 @@ bool Ship::IsReadyToJump(bool waitingIsReady) const
 
 
 
+// Check if this ship has a multi-jump drive installed, allowing it to jump directly
+// to the far end of a queued multi-system jump path in a single hyperspace jump.
+// This is a generic capability: any outfit may grant it via the "multi jump drive"
+// attribute, so mods can add their own items that take advantage of it.
+bool Ship::HasMultiJumpDrive() const
+{
+	return attributes.Get("multi jump drive") != 0.;
+}
+
+
+
+// Get the jump path this ship's multi-jump drive is queued to follow, in travel
+// order (the next system to visit first, the final destination last).
+const vector<const System *> &Ship::GetJumpPath() const
+{
+	return jumpPath;
+}
+
+
+
+// Set the jump path this ship's multi-jump drive should follow, in travel order.
+void Ship::SetJumpPath(vector<const System *> path)
+{
+	jumpPath = std::move(path);
+}
+
+
+
+// Get the system this ship's multi-jump would actually land in this time. Normally
+// that's the far end of the queued jump path, but a "multi jump max jumps" attribute
+// can cap how many legs are taken in one go, in which case it's wherever that many
+// legs from here ends up instead.
+const System *Ship::MultiJumpDestination() const
+{
+	if(jumpPath.empty())
+		return nullptr;
+
+	size_t cap = MultiJumpLegCap(jumpPath.size(), attributes.Get("multi jump max jumps"));
+	return jumpPath[cap - 1];
+}
+
+
+
+// Get the total fuel needed to travel this ship's queued jump path in a single
+// multi-jump, and whether the final leg taken uses a jump drive. If the drive has a
+// "multi jump max jumps" attribute and the path is longer than that, only the first
+// that many legs are counted, matching MultiJumpDestination(). If the drive has a
+// "multi jump flat fuel" attribute, the cost is just whatever the first leg alone
+// would have cost, the same as EV Nova's Multi-Jump Organ; otherwise it's the sum of
+// every leg taken. The fuel cost is 0 if the path is empty or can't be jumped in full.
+pair<double, bool> Ship::JumpPathFuel() const
+{
+	if(jumpPath.empty() || !currentSystem)
+		return make_pair(0., false);
+
+	size_t cap = MultiJumpLegCap(jumpPath.size(), attributes.Get("multi jump max jumps"));
+
+	double fuelCost = 0.;
+	double firstLegCost = 0.;
+	bool usesJumpDrive = false;
+	const System *from = currentSystem;
+	for(size_t i = 0; i < cap; ++i)
+	{
+		const System *to = jumpPath[i];
+		pair<JumpType, double> jumpUsed = navigation.GetCheapestJumpType(from, to);
+		if(jumpUsed.first == JumpType::NONE)
+			return make_pair(0., false);
+		fuelCost += jumpUsed.second;
+		usesJumpDrive = (jumpUsed.first == JumpType::JUMP_DRIVE);
+		if(!i)
+			firstLegCost = jumpUsed.second;
+		from = to;
+	}
+
+	if(attributes.Get("multi jump flat fuel"))
+		fuelCost = firstLegCost;
+
+	return make_pair(fuelCost, usesJumpDrive);
+}
+
+
+
 // Get this ship's custom swizzle.
 const Swizzle *Ship::CustomSwizzle() const
 {
@@ -3908,6 +4000,20 @@ const System *Ship::GetTargetSystem() const
 
 
 
+const System *Ship::GetHyperspaceSystem() const
+{
+	return hyperspaceSystem;
+}
+
+
+
+int Ship::HyperspaceLegs() const
+{
+	return hyperspaceLegs;
+}
+
+
+
 // Mining target.
 shared_ptr<Minable> Ship::GetTargetAsteroid() const
 {
@@ -4912,10 +5018,36 @@ void Ship::DoInitializeMovement()
 		landingPlanet = GetTargetStellar()->GetPlanet();
 	else if(commands.Has(Command::JUMP) && IsReadyToJump())
 	{
-		hyperspaceSystem = GetTargetSystem();
-		pair<JumpType, double> jumpUsed = navigation.GetCheapestJumpType(hyperspaceSystem);
-		isUsingJumpDrive = (jumpUsed.first == JumpType::JUMP_DRIVE);
-		hyperspaceFuelCost = jumpUsed.second;
+		// A multi-jump drive automatically lets this ship skip straight to the far end
+		// of its queued jump path (or as far as a "multi jump max jumps" cap allows),
+		// whenever that stretch is affordable in a single go. It works alongside the
+		// ship's normal hyperdrive or jump drive rather than replacing it, so a ship
+		// without enough fuel for it still takes the next hop as usual. Only trust the
+		// jump path if it actually starts where this ship is about to jump to; if
+		// something set a target system without keeping the jump path in sync, treat
+		// this as an ordinary jump instead of committing to a stale multi-jump route.
+		bool pathMatchesTarget = !jumpPath.empty() && jumpPath.front() == targetSystem;
+		pair<double, bool> pathJump = (HasMultiJumpDrive() && pathMatchesTarget)
+			? JumpPathFuel() : make_pair(0., false);
+		if(pathJump.first && fuel >= pathJump.first)
+		{
+			hyperspaceSystem = MultiJumpDestination();
+			isUsingJumpDrive = pathJump.second;
+			hyperspaceFuelCost = pathJump.first;
+			// A "multi jump cumulative time" attribute makes this jump advance the
+			// calendar by one day per leg taken, like that many ordinary jumps back
+			// to back, instead of the usual flat one day for the whole jump.
+			hyperspaceLegs = attributes.Get("multi jump cumulative time")
+				? static_cast<int>(MultiJumpLegCap(jumpPath.size(), attributes.Get("multi jump max jumps"))) : 1;
+		}
+		else
+		{
+			hyperspaceSystem = GetTargetSystem();
+			pair<JumpType, double> jumpUsed = navigation.GetCheapestJumpType(hyperspaceSystem);
+			isUsingJumpDrive = (jumpUsed.first == JumpType::JUMP_DRIVE);
+			hyperspaceFuelCost = jumpUsed.second;
+			hyperspaceLegs = 1;
+		}
 	}
 }
 

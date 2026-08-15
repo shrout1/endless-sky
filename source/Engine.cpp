@@ -643,9 +643,21 @@ void Engine::Step(bool isActive)
 		player.SetPlanet(flagship->GetPlanet());
 
 	const System *currentSystem = player.GetSystem();
-	// Update this here, for thread safety.
-	if(player.HasTravelPlan() && currentSystem == player.TravelPlan().back())
-		player.PopTravel();
+	// Update this here, for thread safety. A multi-jump drive may have skipped several
+	// systems in the plan at once, or if it has a "multi jump max jumps" cap, only some
+	// of them, so pop everything up through wherever the ship actually ended up rather
+	// than assuming it's always just the next system or the very last one.
+	if(player.HasTravelPlan())
+	{
+		const vector<const System *> &plan = player.TravelPlan();
+		if(find(plan.begin(), plan.end(), currentSystem) != plan.end())
+		{
+			while(player.HasTravelPlan() && player.TravelPlan().back() != currentSystem)
+				player.PopTravel();
+			if(player.HasTravelPlan())
+				player.PopTravel();
+		}
+	}
 	// Check if the player's travel plan is still valid.
 	if(flagship && player.HasTravelPlan())
 	{
@@ -1491,7 +1503,7 @@ void Engine::BreakTargeting(const Government *gov)
 
 
 
-void Engine::EnterSystem()
+void Engine::EnterSystem(int days)
 {
 	ai.Clean();
 
@@ -1501,7 +1513,7 @@ void Engine::EnterSystem()
 
 	doEnter = true;
 	doEnterLabels = true;
-	player.AdvanceDate();
+	player.AdvanceDate(days);
 	const Date &today = player.GetDate();
 
 	const System *system = flagship->GetSystem();
@@ -1864,7 +1876,9 @@ void Engine::CalculateUnpaused(const Ship *flagship, const System *playerSystem)
 		doFlash = Preferences::Has("Show hyperspace flash");
 		playerSystem = flagship->GetSystem();
 		player.SetSystem(*playerSystem);
-		EnterSystem();
+		// Wormhole travel is never a multi-jump, regardless of what the flagship's
+		// last actual hyperspace jump was worth in calendar days.
+		EnterSystem(wormholeEntry ? 1 : flagship->HyperspaceLegs());
 	}
 	PrunePointers(ships);
 

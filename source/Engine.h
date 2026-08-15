@@ -179,7 +179,10 @@ private:
 
 
 private:
-	void EnterSystem();
+	// days is how many calendar days this system entry counts as, e.g. more than 1
+	// for a multi-jump drive with "multi jump cumulative time" that just took several
+	// legs at once. Defaults to 1 for ordinary entries like taking off from a planet.
+	void EnterSystem(int days = 1);
 
 	void CalculateStep();
 	// Calculate things that require the engine not to be paused.
